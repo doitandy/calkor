@@ -1,0 +1,169 @@
+use std::collections::{HashMap, HashSet};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const SSH_FAIL_THRESHOLD: usize = 10;
+const SSH_WINDOW_SECS: u64 = 60;
+const PORT_SCAN_THRESHOLD: usize = 5;
+
+pub struct SecurityMonitor {
+    ssh_failures: HashMap<String, Vec<Instant>>,
+    last_journal_ts: String,
+    last_alert: HashMap<&'static str, Instant>,
+}
+
+impl SecurityMonitor {
+    pub fn new() -> Self {
+        Self {
+            ssh_failures: HashMap::new(),
+            last_journal_ts: "now".to_string(),
+            last_alert: HashMap::new(),
+        }
+    }
+
+    pub fn check(&mut self) -> Vec<String> {
+        let mut alerts = vec![];
+
+        // SSH 및 Sudo 로그 확인 (Journalctl 사용)
+        let logs = self.get_recent_logs();
+        
+        for line in logs.lines() {
+            // 1. SSH 실패 감지
+            if line.contains("Failed password") {
+                if let Some(ip) = extract_ssh_ip(line) {
+                    self.ssh_failures.entry(ip).or_default().push(Instant::now());
+                }
+            }
+
+            // 2. SSH 성공 알림 (신규)
+            if line.contains("Accepted password") || line.contains("Accepted publickey") {
+                if self.cooldown_passed("ssh_success") {
+                    alerts.push(format!("🔓 SSH 로그인 성공\n{}", line.split("sshd").last().unwrap_or(line)));
+                    self.last_alert.insert("ssh_success", Instant::now());
+                }
+            }
+
+            // 3. Sudo 명령어 감지 (신규)
+            if line.contains("sudo:") && line.contains("COMMAND=") {
+                if self.cooldown_passed("sudo_cmd") {
+                    alerts.push(format!("🛠️ 관리자 명령어 실행\n{}", line.split("sudo:").last().unwrap_or(line)));
+                    self.last_alert.insert("sudo_cmd", Instant::now());
+                }
+            }
+        }
+
+        // 브루트포스 체크
+        if let Some(a) = self.check_brute_force() {
+            if self.cooldown_passed("ssh_brute") {
+                alerts.push(a);
+                self.last_alert.insert("ssh_brute", Instant::now());
+            }
+        }
+
+        // 포트 스캔 체크
+        if let Some(a) = self.check_port_scan() {
+            if self.cooldown_passed("portscan") {
+                alerts.push(a);
+                self.last_alert.insert("portscan", Instant::now());
+            }
+        }
+
+        alerts
+    }
+
+    fn get_recent_logs(&mut self) -> String {
+        let output = Command::new("sudo")
+            .args(&["journalctl", "--since", "1 minute ago", "--no-pager"])
+            .output();
+        
+        match output {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn cooldown_passed(&self, key: &'static str) -> bool {
+        self.last_alert
+            .get(key)
+            .map(|t| t.elapsed().as_secs() >= 60) // 알림 너무 자주 오지 않게 1분 쿨다운
+            .unwrap_or(true)
+    }
+
+    fn check_brute_force(&mut self) -> Option<String> {
+        let window = Duration::from_secs(SSH_WINDOW_SECS);
+        let mut worst: Option<(String, usize)> = None;
+
+        for (ip, times) in &mut self.ssh_failures {
+            times.retain(|t| t.elapsed() < window);
+            if times.len() >= SSH_FAIL_THRESHOLD {
+                if worst.as_ref().map(|(_, c)| times.len() > *c).unwrap_or(true) {
+                    worst = Some((ip.clone(), times.len()));
+                }
+            }
+        }
+
+        worst.map(|(ip, count)| {
+            format!(
+                "🚨 SSH 브루트포스 의심\nIP: {}\n{}초간 {}회 로그인 실패",
+                ip, SSH_WINDOW_SECS, count
+            )
+        })
+    }
+
+    fn check_port_scan(&self) -> Option<String> {
+        let content = std::fs::read_to_string("/proc/net/tcp").ok()?;
+        let mut ports_by_ip: HashMap<String, HashSet<u16>> = HashMap::new();
+
+        for line in content.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 { continue; }
+
+            let local = fields[1];
+            let remote = fields[2];
+
+            if let (Some(local_port), Some(remote_ip), Some(remote_port)) = 
+                (parse_port(local), parse_ip(remote), parse_port(remote)) 
+            {
+                // NAS IP(192.168.1.22) 및 화이트리스트 IP 제외
+                if remote_ip == "192.168.1.22" { continue; }
+                
+                // 일반적인 아웃고잉 포트 및 웰노운 포트 제외 (HTTP, HTTPS, SMB)
+                if remote_port == 443 || remote_port == 80 || remote_port == 445 { continue; }
+                
+                // 로컬 포트가 서비스 포트(10000 이하)인 경우만 스캔으로 간주 (아웃고잉 임시 포트 제외)
+                if local_port > 10000 { continue; }
+
+                if remote_ip != "0.0.0.0" && !remote_ip.starts_with("127.") {
+                    ports_by_ip.entry(remote_ip).or_default().insert(local_port);
+                }
+            }
+        }
+
+        if let Some((ip, ports)) = ports_by_ip.iter().max_by_key(|(_, p)| p.len()) {
+            if ports.len() >= PORT_SCAN_THRESHOLD {
+                return Some(format!(
+                    "🔍 포트 스캔 감지\nIP: {}\n여러 포트({})에 접근 시도 중",
+                    ip, ports.len()
+                ));
+            }
+        }
+        None
+    }
+}
+
+fn extract_ssh_ip(line: &str) -> Option<String> {
+    line.split("from ").nth(1)?.split_whitespace().next().map(|s| s.to_string())
+}
+
+fn parse_port(hex: &str) -> Option<u16> {
+    let parts: Vec<&str> = hex.split(':').collect();
+    if parts.len() != 2 { return None; }
+    u16::from_str_radix(parts[1], 16).ok()
+}
+
+fn parse_ip(hex: &str) -> Option<String> {
+    let parts: Vec<&str> = hex.split(':').collect();
+    if parts.len() != 2 { return None; }
+    let raw = u32::from_str_radix(parts[0], 16).ok()?;
+    Some(format!("{}.{}.{}.{}", raw & 0xFF, (raw >> 8) & 0xFF, (raw >> 16) & 0xFF, (raw >> 24) & 0xFF))
+}

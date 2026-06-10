@@ -1,0 +1,12 @@
+[package]
+name = "andy_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "andy_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+# 0.20.3에서 0.21.0 이상으로 버전 업그레이드
+pyo3 = { version = "0.21", features = ["extension-module"] }
